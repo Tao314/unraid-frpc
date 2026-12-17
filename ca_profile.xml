@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CommunityApplications>
+  <Profile>Unraid plugins by Tao314. Currently publishing unraid-frpc: manage the frp client (frpc) from the Unraid Settings page — server, token, tunnels, start/stop/restart and autostart, without hand-editing config files. Support via GitHub issues.</Profile>
+  <Icon>https://raw.githubusercontent.com/Tao314/unraid-frpc/main/icon.svg</Icon>
+  <WebPage>https://github.com/Tao314/unraid-frpc</WebPage>
+  <Forum>https://github.com/Tao314/unraid-frpc/issues</Forum>
+</CommunityApplications>

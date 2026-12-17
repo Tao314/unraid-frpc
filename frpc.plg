@@ -1,0 +1,860 @@
+<?xml version='1.0' standalone='yes'?>
+<!DOCTYPE PLUGIN [
+  <!ENTITY name "frpc">
+  <!ENTITY author "Tao314">
+  <!ENTITY version "2026.12.17.1">
+  <!ENTITY pluginURL "https://raw.githubusercontent.com/Tao314/unraid-frpc/main/frpc.plg">
+  <!ENTITY support "https://github.com/Tao314/unraid-frpc">
+]>
+<PLUGIN name="&name;" author="&author;" version="&version;" pluginURL="&pluginURL;" support="&support;">
+<CHANGES>
+###2026.12.17.1
+- Tunnel list sorted by local IP, then local port (display and saved
+  config); click the Local IP header to toggle ascending/descending.
+###2026.12.17
+- Initial release: Settings page for frpc (server, token, tunnels),
+  start/stop/restart, autostart toggle, log view.
+- Reuses existing /boot/config/frpc/frpc.toml and binary; downloads
+  frp v0.72.0 frpc (linux_amd64) only if the binary is missing.
+- Migrates autostart away from /boot/config/go (with backup).
+</CHANGES>
+
+<FILE Run="/bin/bash">
+<INLINE>
+<![CDATA[
+# frpc plugin install
+FRP_VERSION="0.72.0"
+PLUGIN_DIR="/usr/local/emhttp/plugins/frpc"
+BOOT_PLUGIN_DIR="/boot/config/plugins/frpc"
+FRPC_DIR="/boot/config/frpc"
+
+mkdir -p "$BOOT_PLUGIN_DIR" "$FRPC_DIR" "$PLUGIN_DIR/include" "$PLUGIN_DIR/scripts"
+
+# Default settings: start on boot unless the user turned it off.
+if [ ! -f "$BOOT_PLUGIN_DIR/frpc.cfg" ]; then
+  echo 'ENABLED="yes"' > "$BOOT_PLUGIN_DIR/frpc.cfg"
+fi
+
+# Download the frpc binary once; afterwards it lives on the flash drive and
+# is reused across reboots and plugin updates. A failed download or a binary
+# that does not run is reported but does not abort the install, and an
+# existing binary is never touched.
+if [ -f "$FRPC_DIR/frpc" ]; then
+  chmod +x "$FRPC_DIR/frpc" 2>/dev/null
+else
+  echo "frpc binary not found, downloading frp v${FRP_VERSION} (linux_amd64)..."
+  TMPDIR_DL="$(mktemp -d)"
+  TARBALL="$TMPDIR_DL/frp.tar.gz"
+  URL="https://github.com/fatedier/frp/releases/download/v${FRP_VERSION}/frp_${FRP_VERSION}_linux_amd64.tar.gz"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --connect-timeout 15 -o "$TARBALL" "$URL"
+  else
+    wget -q -O "$TARBALL" "$URL"
+  fi
+  if [ -s "$TARBALL" ] && tar -xzf "$TARBALL" -C "$TMPDIR_DL" 2>/dev/null; then
+    EXTRACTED="$(find "$TMPDIR_DL" -type f -name frpc | head -n 1)"
+    if [ -n "$EXTRACTED" ]; then
+      chmod +x "$EXTRACTED"
+      if "$EXTRACTED" -v >/dev/null 2>&1; then
+        cp -f "$EXTRACTED" "$FRPC_DIR/frpc"
+        chmod +x "$FRPC_DIR/frpc"
+        echo "frpc $("$FRPC_DIR/frpc" -v 2>/dev/null) installed to $FRPC_DIR/frpc"
+      else
+        echo "ERROR: downloaded frpc failed verification (-v), not installing it." >&2
+        echo "       Put a working frpc binary at $FRPC_DIR/frpc manually." >&2
+      fi
+    else
+      echo "ERROR: frpc not found inside the downloaded archive." >&2
+    fi
+  else
+    echo "ERROR: failed to download or extract $URL" >&2
+    echo "       Put a working frpc binary at $FRPC_DIR/frpc manually." >&2
+  fi
+  rm -rf "$TMPDIR_DL"
+fi
+
+# Default config template for a fresh install (existing config is kept).
+if [ ! -f "$FRPC_DIR/frpc.toml" ]; then
+  cat > "$FRPC_DIR/frpc.toml" <<'EOF_FRPC_TOML'
+serverAddr = ""
+serverPort = 5443
+
+[auth]
+token = ""
+EOF_FRPC_TOML
+  echo "Created $FRPC_DIR/frpc.toml - configure it in Settings -> frpc."
+fi
+
+cat > "$PLUGIN_DIR/frpc.page" <<'EOF_FRPC_PAGE'
+Menu="Settings"
+Title="frpc"
+---
+<?PHP
+require_once '/usr/local/emhttp/plugins/frpc/include/frpc.inc.php';
+// emhttp standard: csrf_token lives in var.ini; read it explicitly instead
+// of relying on a $var global that may not be in page scope (proxy access
+// then rendered an empty token and every POST failed CSRF validation).
+$var = @parse_ini_file('/var/local/emhttp/var.ini');
+if (!is_array($var)) $var = array();
+
+$notice = '';
+$errors = array();
+$cfg = frpc_read_cfg();
+$toml = frpc_read_toml();
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+  if (isset($var['csrf_token']) && trim($var['csrf_token']) !== ''
+      && (!isset($_POST['csrf_token'])
+          || !hash_equals(trim($var['csrf_token']), trim((string)$_POST['csrf_token'])))) {
+    $errors[] = 'CSRF 校验失败，请刷新页面后重试';
+  } else {
+    $action = isset($_POST['action']) ? $_POST['action'] : '';
+    if (in_array($action, array('start', 'stop', 'restart'), true)) {
+      $notice = frpc_service($action);
+    } elseif ($action === 'save') {
+      $new = frpc_empty_config();
+      // Keep unknown keys/sections from the current file.
+      $new['extra'] = $toml['extra'];
+      $new['extra_sections'] = $toml['extra_sections'];
+      $new['serverAddr'] = isset($_POST['serverAddr']) ? trim($_POST['serverAddr']) : '';
+      $new['serverPort'] = isset($_POST['serverPort']) ? trim($_POST['serverPort']) : '';
+      $new['token'] = isset($_POST['token']) ? trim($_POST['token']) : '';
+      $names = isset($_POST['proxy_name']) && is_array($_POST['proxy_name']) ? $_POST['proxy_name'] : array();
+      foreach ($names as $i => $name) {
+        $row = array(
+          'name' => trim((string)$name),
+          'type' => isset($_POST['proxy_type'][$i]) ? $_POST['proxy_type'][$i] : 'tcp',
+          'localIP' => isset($_POST['proxy_localIP'][$i]) ? trim($_POST['proxy_localIP'][$i]) : '',
+          'localPort' => isset($_POST['proxy_localPort'][$i]) ? trim($_POST['proxy_localPort'][$i]) : '',
+          'remotePort' => isset($_POST['proxy_remotePort'][$i]) ? trim($_POST['proxy_remotePort'][$i]) : '',
+          'extra' => array(),
+        );
+        // Fully blank rows (e.g. an added-but-unused row) are skipped.
+        if ($row['name'] === '' && $row['localIP'] === ''
+            && $row['localPort'] === '' && $row['remotePort'] === '') continue;
+        // Preserve unknown keys of an existing proxy with the same name.
+        foreach ($toml['proxies'] as $old) {
+          if ($old['name'] === $row['name'] && !empty($old['extra'])) {
+            $row['extra'] = $old['extra'];
+            break;
+          }
+        }
+        $new['proxies'][] = $row;
+      }
+      $errors = frpc_validate($new);
+      if (empty($errors)) {
+        $new['serverPort'] = intval($new['serverPort']);
+        foreach ($new['proxies'] as $i => $p) {
+          $new['proxies'][$i]['localPort'] = intval($p['localPort']);
+          $new['proxies'][$i]['remotePort'] = intval($p['remotePort']);
+        }
+        $cfg['ENABLED'] = (isset($_POST['enabled']) && $_POST['enabled'] === 'yes') ? 'yes' : 'no';
+        if (frpc_write_toml($new) && frpc_write_cfg($cfg)) {
+          $toml = $new;
+          $notice = '已保存。配置在重启 frpc 后生效，可点下方「重启」立即应用。';
+        } else {
+          $errors[] = '写入配置失败，请检查 /boot 是否可写';
+        }
+      } else {
+        $toml = $new; // redisplay what the user typed
+      }
+    }
+  }
+}
+
+frpc_sort_proxies($toml['proxies']);
+$pid = frpc_pid();
+$running = $pid > 0;
+$version = frpc_version();
+$log = frpc_log_tail(100);
+$csrf = isset($var['csrf_token']) ? $var['csrf_token'] : '';
+function frpc_h($s) { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
+?>
+<style>
+#frpc-wrap table { border-collapse: collapse; }
+#frpc-wrap th, #frpc-wrap td { padding: 4px 8px; text-align: left; }
+#frpc-wrap input[type=text], #frpc-wrap input[type=password],
+#frpc-wrap input[type=number] { width: 100%; box-sizing: border-box; }
+#frpc-wrap .frpc-err { color: #c00; }
+#frpc-wrap .frpc-notice { color: #060; white-space: pre-wrap; }
+#frpc-wrap pre { max-height: 400px; overflow: auto; }
+#frpc-wrap .frpc-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+#frpc-proxies { min-width: 640px; width: 100%; }
+#frpc-proxies td:nth-child(1) input { min-width: 130px; }
+#frpc-proxies td:nth-child(3) input { min-width: 120px; }
+#frpc-proxies td:nth-child(4) input, #frpc-proxies td:nth-child(5) input { min-width: 76px; }
+@media (max-width: 700px) {
+  #frpc-wrap th, #frpc-wrap td { padding: 4px; }
+  #frpc-wrap button { padding: 6px 10px; }
+}
+</style>
+<div id="frpc-wrap">
+<?PHP if (!empty($errors)): ?>
+  <div class="frpc-err">
+  <?PHP foreach ($errors as $e): ?><p><?=frpc_h($e)?></p><?PHP endforeach; ?>
+  </div>
+<?PHP endif; ?>
+<?PHP if ($notice !== ''): ?><p class="frpc-notice"><?=frpc_h($notice)?></p><?PHP endif; ?>
+
+<table>
+  <tr><td>状态</td><td><?=$running ? '运行中' : '已停止'?><?=$running ? '（PID ' . $pid . '）' : ''?></td></tr>
+  <tr><td>版本</td><td><?=frpc_h($version !== '' ? $version : '未安装')?></td></tr>
+  <tr><td>配置文件</td><td>/boot/config/frpc/frpc.toml</td></tr>
+</table>
+
+<form method="post">
+  <input type="hidden" name="csrf_token" value="<?=frpc_h($csrf)?>">
+  <button type="submit" name="action" value="start" <?=$running ? 'disabled' : ''?>>启动</button>
+  <button type="submit" name="action" value="stop" <?=$running ? '' : 'disabled'?>>停止</button>
+  <button type="submit" name="action" value="restart">重启</button>
+</form>
+
+<form method="post" id="frpc-form">
+  <input type="hidden" name="csrf_token" value="<?=frpc_h($csrf)?>">
+  <table>
+    <tr>
+      <td>开机自启</td>
+      <td>
+        <select name="enabled">
+          <option value="yes" <?=$cfg['ENABLED'] === 'yes' ? 'selected' : ''?>>启用</option>
+          <option value="no" <?=$cfg['ENABLED'] !== 'yes' ? 'selected' : ''?>>禁用</option>
+        </select>
+      </td>
+    </tr>
+    <tr><td>服务器地址</td><td><input type="text" name="serverAddr" value="<?=frpc_h($toml['serverAddr'])?>" placeholder="frps.example.com"></td></tr>
+    <tr><td>服务器端口</td><td><input type="number" name="serverPort" min="1" max="65535" value="<?=frpc_h($toml['serverPort'])?>"></td></tr>
+    <tr><td>Token</td><td><input type="password" name="token" value="<?=frpc_h($toml['token'])?>" autocomplete="off"></td></tr>
+  </table>
+
+  <p><strong>隧道</strong></p>
+  <div class="frpc-scroll">
+  <table id="frpc-proxies">
+    <thead>
+      <tr><th>名称</th><th>类型</th><th id="frpc-sort-ip" style="cursor:pointer" title="按本地 IP 排序（点击切换升/降序）">本地 IP <span id="frpc-sort-arrow">▲</span></th><th>本地端口</th><th>远程端口</th><th></th></tr>
+    </thead>
+    <tbody>
+    <?PHP foreach ($toml['proxies'] as $p): ?>
+      <tr>
+        <td><input type="text" name="proxy_name[]" value="<?=frpc_h($p['name'])?>"></td>
+        <td>
+          <select name="proxy_type[]">
+            <option value="tcp" <?=$p['type'] === 'tcp' ? 'selected' : ''?>>tcp</option>
+            <option value="udp" <?=$p['type'] === 'udp' ? 'selected' : ''?>>udp</option>
+          </select>
+        </td>
+        <td><input type="text" name="proxy_localIP[]" value="<?=frpc_h($p['localIP'])?>"></td>
+        <td><input type="number" name="proxy_localPort[]" min="1" max="65535" value="<?=frpc_h($p['localPort'])?>"></td>
+        <td><input type="number" name="proxy_remotePort[]" min="1" max="65535" value="<?=frpc_h($p['remotePort'])?>"></td>
+        <td><button type="button" class="frpc-del">删除</button></td>
+      </tr>
+    <?PHP endforeach; ?>
+    </tbody>
+  </table>
+  </div>
+  <p>
+    <button type="button" id="frpc-add">添加隧道</button>
+    <button type="submit" name="action" value="save">保存</button>
+    <span>保存后重启 frpc 生效。</span>
+  </p>
+</form>
+
+<p><strong>日志（最后 100 行）</strong></p>
+<pre><?=frpc_h($log !== '' ? $log : '（暂无日志）')?></pre>
+</div>
+<script>
+(function () {
+  var tbody = document.querySelector('#frpc-proxies tbody');
+  function bindDelete(btn) {
+    btn.addEventListener('click', function () {
+      btn.closest('tr').remove();
+    });
+  }
+  document.querySelectorAll('.frpc-del').forEach(bindDelete);
+  var sortDir = 1;
+  function ipNum(s) {
+    var p = String(s).trim().split('.');
+    if (p.length !== 4) return null;
+    var n = 0;
+    for (var i = 0; i < 4; i++) {
+      if (!/^\d+$/.test(p[i]) || +p[i] > 255) return null;
+      n = n * 256 + (+p[i]);
+    }
+    return n;
+  }
+  document.getElementById('frpc-sort-ip').addEventListener('click', function () {
+    sortDir = -sortDir;
+    var rows = Array.prototype.slice.call(tbody.querySelectorAll('tr'));
+    rows.sort(function (ra, rb) {
+      var ia = ipNum(ra.querySelector('[name="proxy_localIP[]"]').value);
+      var ib = ipNum(rb.querySelector('[name="proxy_localIP[]"]').value);
+      if (ia !== null && ib !== null && ia !== ib) return (ia - ib) * sortDir;
+      if ((ia === null) !== (ib === null)) return (ia !== null ? -1 : 1) * sortDir;
+      var pa = +ra.querySelector('[name="proxy_localPort[]"]').value || 0;
+      var pb = +rb.querySelector('[name="proxy_localPort[]"]').value || 0;
+      return (pa - pb) * sortDir;
+    });
+    rows.forEach(function (r) { tbody.appendChild(r); });
+    document.getElementById('frpc-sort-arrow').textContent = sortDir > 0 ? '▲' : '▼';
+  });
+  document.getElementById('frpc-add').addEventListener('click', function () {
+    var tr = document.createElement('tr');
+    tr.innerHTML =
+      '<td><input type="text" name="proxy_name[]" value=""></td>' +
+      '<td><select name="proxy_type[]"><option value="tcp">tcp</option>' +
+      '<option value="udp">udp</option></select></td>' +
+      '<td><input type="text" name="proxy_localIP[]" value="127.0.0.1"></td>' +
+      '<td><input type="number" name="proxy_localPort[]" min="1" max="65535" value=""></td>' +
+      '<td><input type="number" name="proxy_remotePort[]" min="1" max="65535" value=""></td>' +
+      '<td><button type="button" class="frpc-del">删除</button></td>';
+    tbody.appendChild(tr);
+    bindDelete(tr.querySelector('.frpc-del'));
+  });
+})();
+</script>
+EOF_FRPC_PAGE
+
+cat > "$PLUGIN_DIR/include/frpc.inc.php" <<'EOF_FRPC_INC'
+<?PHP
+// frpc.inc.php - config parsing / generation / validation for the frpc plugin.
+// Config file: /boot/config/frpc/frpc.toml (subset of TOML used by frpc):
+//   serverAddr / serverPort / auth.token / [[proxies]] ...
+// Unknown top-level keys, unknown sections and unknown proxy keys are kept
+// verbatim (raw value text) so a save from the settings page does not drop
+// settings this plugin does not understand.
+
+define('FRPC_TOML', '/boot/config/frpc/frpc.toml');
+define('FRPC_CFG', '/boot/config/plugins/frpc/frpc.cfg');
+define('FRPC_BIN_BOOT', '/boot/config/frpc/frpc');
+define('FRPC_BIN_RUN', '/usr/local/bin/frpc');
+define('FRPC_RC', '/usr/local/emhttp/plugins/frpc/scripts/rc.frpc');
+define('FRPC_PIDFILE', '/var/run/frpc.pid');
+define('FRPC_LOG', '/var/log/frpc.log');
+
+/* ---------------- plugin cfg (ENABLED) ---------------- */
+
+function frpc_read_cfg() {
+  $cfg = array('ENABLED' => 'yes');
+  if (is_file(FRPC_CFG)) {
+    $parsed = @parse_ini_file(FRPC_CFG);
+    if (is_array($parsed)) {
+      foreach ($parsed as $k => $v) $cfg[$k] = $v;
+    }
+  }
+  return $cfg;
+}
+
+function frpc_write_cfg($cfg) {
+  $dir = dirname(FRPC_CFG);
+  if (!is_dir($dir)) @mkdir($dir, 0777, true);
+  $out = '';
+  foreach ($cfg as $k => $v) {
+    $out .= $k . '="' . str_replace(array('\\', '"'), array('\\\\', '\\"'), (string)$v) . "\"\n";
+  }
+  return frpc_atomic_write(FRPC_CFG, $out);
+}
+
+function frpc_atomic_write($path, $content) {
+  $dir = dirname($path);
+  if (!is_dir($dir)) @mkdir($dir, 0777, true);
+  $tmp = $path . '.tmp.' . getmypid();
+  if (@file_put_contents($tmp, $content) === false) return false;
+  if (!@rename($tmp, $path)) {
+    @unlink($tmp);
+    return false;
+  }
+  return true;
+}
+
+/* ---------------- TOML subset ---------------- */
+
+function frpc_empty_config() {
+  return array(
+    'serverAddr' => '',
+    'serverPort' => 5443,
+    'token' => '',
+    'extra' => array(),          // unknown top-level key => raw value text
+    'extra_sections' => array(), // section name => list of raw "key = value" lines
+    'proxies' => array(),        // each: name,type,localIP,localPort,remotePort,extra
+  );
+}
+
+// Parse one TOML scalar value. Returns string|int|float|bool, or the raw
+// text for anything else (arrays, inline tables, dates...).
+function frpc_toml_parse_value($raw) {
+  $raw = trim($raw);
+  if (strlen($raw) >= 2 && $raw[0] === '"') {
+    // Basic string: scan to the closing quote (a trailing comment may
+    // follow), decoding the common escapes.
+    $out = '';
+    for ($i = 1; $i < strlen($raw); $i++) {
+      $c = $raw[$i];
+      if ($c === '"') break;
+      if ($c === '\\' && $i + 1 < strlen($raw)) {
+        $n = $raw[++$i];
+        if ($n === 'n') $out .= "\n";
+        elseif ($n === 't') $out .= "\t";
+        elseif ($n === 'r') $out .= "\r";
+        else $out .= $n;
+      } else {
+        $out .= $c;
+      }
+    }
+    return $out;
+  }
+  if (strlen($raw) >= 2 && $raw[0] === "'") {
+    $end = strpos($raw, "'", 1);
+    return $end === false ? substr($raw, 1) : substr($raw, 1, $end - 1);
+  }
+  if ($raw === 'true') return true;
+  if ($raw === 'false') return false;
+  if (preg_match('/^[+-]?\d+$/', $raw)) return intval($raw);
+  if (is_numeric($raw)) return floatval($raw);
+  return $raw;
+}
+
+function frpc_toml_quote($s) {
+  $s = str_replace(
+    array('\\', '"', "\n", "\r", "\t"),
+    array('\\\\', '\\"', '\\n', '\\r', '\\t'),
+    (string)$s
+  );
+  return '"' . $s . '"';
+}
+
+function frpc_parse_toml_text($text) {
+  $cfg = frpc_empty_config();
+  $section = null;      // null = top level, 'auth', 'proxies', or other name
+  $proxy = null;        // reference target index while in [[proxies]]
+  foreach (preg_split('/\r\n|\r|\n/', (string)$text) as $line) {
+    $t = trim($line);
+    if ($t === '' || $t[0] === '#') continue;
+    if (preg_match('/^\[\[(.+)\]\]$/', $t, $m)) {
+      $name = trim($m[1]);
+      if ($name === 'proxies') {
+        $cfg['proxies'][] = array(
+          'name' => '', 'type' => 'tcp', 'localIP' => '127.0.0.1',
+          'localPort' => '', 'remotePort' => '', 'extra' => array(),
+        );
+        $proxy = count($cfg['proxies']) - 1;
+        $section = 'proxies';
+      } else {
+        // Unknown array-of-tables: keep raw under its name.
+        $section = '[[' . $name . ']]';
+        if (!isset($cfg['extra_sections'][$section])) $cfg['extra_sections'][$section] = array();
+        $proxy = null;
+      }
+      continue;
+    }
+    if (preg_match('/^\[(.+)\]$/', $t, $m)) {
+      $section = trim($m[1]);
+      $proxy = null;
+      if ($section !== 'auth' && !isset($cfg['extra_sections'][$section])) {
+        $cfg['extra_sections'][$section] = array();
+      }
+      continue;
+    }
+    if (!preg_match('/^([A-Za-z0-9_.\-]+)\s*=\s*(.+)$/', $t, $m)) {
+      // Unrecognized line: preserve it in the current unknown section,
+      // or as a raw top-level line so nothing is silently lost.
+      if ($section !== null && $section !== 'auth' && $section !== 'proxies') {
+        $cfg['extra_sections'][$section][] = $t;
+      } elseif ($section === null) {
+        $cfg['extra']['#raw' . count($cfg['extra'])] = $t;
+      }
+      continue;
+    }
+    $key = $m[1];
+    $raw = trim($m[2]);
+    // Strip a trailing comment outside of quotes (simple heuristic).
+    if ($raw !== '' && $raw[0] !== '"' && $raw[0] !== "'") {
+      $hash = strpos($raw, ' #');
+      if ($hash !== false) $raw = trim(substr($raw, 0, $hash));
+    }
+    $value = frpc_toml_parse_value($raw);
+
+    if ($section === null) {
+      if ($key === 'serverAddr') $cfg['serverAddr'] = (string)$value;
+      elseif ($key === 'serverPort') $cfg['serverPort'] = $value;
+      elseif ($key === 'auth.token' || $key === 'token') $cfg['token'] = (string)$value;
+      else $cfg['extra'][$key] = $raw;
+    } elseif ($section === 'auth') {
+      if ($key === 'token') $cfg['token'] = (string)$value;
+      else {
+        if (!isset($cfg['extra_sections']['auth'])) $cfg['extra_sections']['auth'] = array();
+        $cfg['extra_sections']['auth'][] = $key . ' = ' . $raw;
+      }
+    } elseif ($section === 'proxies' && $proxy !== null) {
+      if (in_array($key, array('name', 'type', 'localIP', 'localPort', 'remotePort'), true)) {
+        $cfg['proxies'][$proxy][$key] = $value;
+      } else {
+        $cfg['proxies'][$proxy]['extra'][$key] = $raw;
+      }
+    } else {
+      $cfg['extra_sections'][$section][] = $key . ' = ' . $raw;
+    }
+  }
+  return $cfg;
+}
+
+// Sort proxies by local IP (numeric), then local port. Non-IP hosts sort
+// after IPs, alphabetically. $dir: 1 ascending, -1 descending.
+function frpc_sort_proxies(&$proxies, $dir = 1) {
+  usort($proxies, function ($a, $b) use ($dir) {
+    $ia = ip2long(trim((string)$a['localIP']));
+    $ib = ip2long(trim((string)$b['localIP']));
+    if ($ia !== false && $ib !== false) {
+      if ($ia !== $ib) return ($ia < $ib ? -1 : 1) * $dir;
+    } elseif ($ia !== false || $ib !== false) {
+      return ($ia !== false ? -1 : 1) * $dir;
+    } else {
+      $c = strcasecmp((string)$a['localIP'], (string)$b['localIP']);
+      if ($c !== 0) return $c * $dir;
+    }
+    $pa = intval($a['localPort']); $pb = intval($b['localPort']);
+    if ($pa !== $pb) return ($pa < $pb ? -1 : 1) * $dir;
+    return strcasecmp((string)$a['name'], (string)$b['name']) * $dir;
+  });
+}
+
+function frpc_generate_toml($cfg) {
+  frpc_sort_proxies($cfg['proxies']);
+  $out = "# frpc configuration - managed by the Unraid frpc plugin\n";
+  $out .= 'serverAddr = ' . frpc_toml_quote($cfg['serverAddr']) . "\n";
+  $out .= 'serverPort = ' . intval($cfg['serverPort']) . "\n";
+  foreach ($cfg['extra'] as $k => $raw) {
+    if (strpos($k, '#raw') === 0) $out .= $raw . "\n";
+    else $out .= $k . ' = ' . $raw . "\n";
+  }
+  $out .= "\n[auth]\n";
+  $out .= 'token = ' . frpc_toml_quote($cfg['token']) . "\n";
+  if (!empty($cfg['extra_sections']['auth'])) {
+    foreach ($cfg['extra_sections']['auth'] as $line) $out .= $line . "\n";
+  }
+  foreach ($cfg['extra_sections'] as $name => $lines) {
+    if ($name === 'auth') continue;
+    $out .= "\n";
+    if (strpos($name, '[[') === 0) $out .= $name . "\n";
+    else $out .= '[' . $name . "]\n";
+    foreach ($lines as $line) $out .= $line . "\n";
+  }
+  foreach ($cfg['proxies'] as $p) {
+    $out .= "\n[[proxies]]\n";
+    $out .= 'name = ' . frpc_toml_quote($p['name']) . "\n";
+    $out .= 'type = ' . frpc_toml_quote($p['type']) . "\n";
+    $out .= 'localIP = ' . frpc_toml_quote($p['localIP']) . "\n";
+    $out .= 'localPort = ' . intval($p['localPort']) . "\n";
+    $out .= 'remotePort = ' . intval($p['remotePort']) . "\n";
+    if (!empty($p['extra'])) {
+      foreach ($p['extra'] as $k => $raw) $out .= $k . ' = ' . $raw . "\n";
+    }
+  }
+  return $out;
+}
+
+function frpc_read_toml() {
+  if (!is_file(FRPC_TOML)) return frpc_empty_config();
+  return frpc_parse_toml_text((string)@file_get_contents(FRPC_TOML));
+}
+
+function frpc_write_toml($cfg) {
+  return frpc_atomic_write(FRPC_TOML, frpc_generate_toml($cfg));
+}
+
+/* ---------------- validation ---------------- */
+
+// Returns a list of human-readable error strings; empty means valid.
+function frpc_validate($cfg) {
+  $errors = array();
+  $addr = trim((string)$cfg['serverAddr']);
+  if ($addr === '') {
+    $errors[] = '服务器地址不能为空';
+  } elseif (preg_match('/\s/', $addr) || strpos($addr, '://') !== false) {
+    $errors[] = '服务器地址格式不正确（只填域名或 IP，不要带协议和空格）';
+  }
+  if (!frpc_valid_port($cfg['serverPort'])) {
+    $errors[] = '服务器端口必须是 1-65535 的整数';
+  }
+  $names = array();
+  $remotePorts = array();
+  foreach ($cfg['proxies'] as $i => $p) {
+    $n = $i + 1;
+    $name = trim((string)$p['name']);
+    if ($name === '') {
+      $errors[] = "第 {$n} 条隧道：名称不能为空";
+    } elseif (!preg_match('/^[A-Za-z0-9_.\-]+$/', $name)) {
+      $errors[] = "第 {$n} 条隧道：名称只能包含字母、数字、下划线、点和连字符";
+    } elseif (isset($names[$name])) {
+      $errors[] = "隧道名称重复：{$name}";
+    }
+    $names[$name] = true;
+    if (!in_array($p['type'], array('tcp', 'udp'), true)) {
+      $errors[] = "第 {$n} 条隧道：类型只能是 tcp 或 udp";
+    }
+    $ip = trim((string)$p['localIP']);
+    if ($ip === '') {
+      $errors[] = "第 {$n} 条隧道：本地 IP 不能为空";
+    } elseif (filter_var($ip, FILTER_VALIDATE_IP) === false
+              && !preg_match('/^[A-Za-z0-9_.\-]+$/', $ip)) {
+      $errors[] = "第 {$n} 条隧道：本地 IP 格式不正确";
+    }
+    if (!frpc_valid_port($p['localPort'])) {
+      $errors[] = "第 {$n} 条隧道：本地端口必须是 1-65535 的整数";
+    }
+    if (!frpc_valid_port($p['remotePort'])) {
+      $errors[] = "第 {$n} 条隧道：远程端口必须是 1-65535 的整数";
+    } elseif (isset($remotePorts[intval($p['remotePort'])])) {
+      $errors[] = '远程端口重复：' . intval($p['remotePort']);
+    } else {
+      $remotePorts[intval($p['remotePort'])] = true;
+    }
+  }
+  return $errors;
+}
+
+function frpc_valid_port($v) {
+  if (is_string($v)) {
+    if (!preg_match('/^\d+$/', trim($v))) return false;
+    $v = intval($v);
+  }
+  return is_int($v) && $v >= 1 && $v <= 65535;
+}
+
+/* ---------------- runtime status ---------------- */
+
+function frpc_pid() {
+  if (!is_file(FRPC_PIDFILE)) return 0;
+  $pid = intval(trim((string)@file_get_contents(FRPC_PIDFILE)));
+  if ($pid > 0 && is_dir('/proc/' . $pid)) return $pid;
+  return 0;
+}
+
+function frpc_version() {
+  foreach (array(FRPC_BIN_RUN, FRPC_BIN_BOOT) as $bin) {
+    if (is_executable($bin)) {
+      $out = array();
+      @exec(escapeshellarg($bin) . ' -v 2>/dev/null', $out);
+      if (!empty($out)) return trim($out[0]);
+    }
+  }
+  return '';
+}
+
+function frpc_log_tail($lines) {
+  if (!is_file(FRPC_LOG)) return '';
+  $all = @file(FRPC_LOG);
+  if ($all === false) return '';
+  return implode('', array_slice($all, -$lines));
+}
+
+function frpc_service($action) {
+  if (!in_array($action, array('start', 'stop', 'restart'), true)) return '';
+  $out = array();
+  @exec(escapeshellarg(FRPC_RC) . ' ' . $action . ' 2>&1', $out);
+  return trim(implode("\n", $out));
+}
+EOF_FRPC_INC
+
+cat > "$PLUGIN_DIR/scripts/rc.frpc" <<'EOF_FRPC_RC'
+#!/bin/bash
+# rc.frpc - frpc service control for Unraid
+# Binary and config live on the flash drive (/boot) so they survive reboots;
+# the binary is copied to RAM (/usr/local/bin) before running.
+
+BIN_SRC="/boot/config/frpc/frpc"
+BIN="/usr/local/bin/frpc"
+CONF="/boot/config/frpc/frpc.toml"
+PIDFILE="/var/run/frpc.pid"
+LOG="/var/log/frpc.log"
+
+pid_from_file() {
+  if [ -f "$PIDFILE" ]; then
+    local p
+    p="$(cat "$PIDFILE" 2>/dev/null)"
+    case "$p" in
+      ''|*[!0-9]*) return 1 ;;
+      *) echo "$p" ;;
+    esac
+  else
+    return 1
+  fi
+}
+
+is_running() {
+  local p
+  p="$(pid_from_file)" || return 1
+  kill -0 "$p" 2>/dev/null
+}
+
+# PIDs of any frpc process (including one started outside this script,
+# e.g. an old /boot/config/go line), excluding this script itself.
+all_pids() {
+  if command -v pgrep >/dev/null 2>&1; then
+    pgrep -x frpc 2>/dev/null
+  else
+    ps -eo pid,comm 2>/dev/null | awk '$2 == "frpc" {print $1}'
+  fi
+}
+
+do_start() {
+  if is_running; then
+    echo "frpc already running (PID $(pid_from_file))"
+    return 0
+  fi
+  # A stray frpc not tracked by the pidfile would fight over remote ports.
+  if [ -n "$(all_pids)" ]; then
+    echo "frpc already running (PID $(all_pids | tr '\n' ' '))"
+    return 0
+  fi
+  if [ -x "$BIN_SRC" ]; then
+    if ! cp -f "$BIN_SRC" "$BIN" 2>/dev/null; then
+      echo "frpc: failed to copy $BIN_SRC to $BIN" >&2
+      return 1
+    fi
+    chmod +x "$BIN"
+  fi
+  if [ ! -x "$BIN" ]; then
+    echo "frpc: binary not found ($BIN_SRC)" >&2
+    return 1
+  fi
+  if [ ! -f "$CONF" ]; then
+    echo "frpc: config not found ($CONF)" >&2
+    return 1
+  fi
+  mkdir -p "$(dirname "$LOG")" "$(dirname "$PIDFILE")"
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] starting frpc" >> "$LOG"
+  nohup "$BIN" -c "$CONF" >> "$LOG" 2>&1 &
+  echo $! > "$PIDFILE"
+  sleep 1
+  if is_running; then
+    echo "frpc started (PID $(pid_from_file))"
+    return 0
+  fi
+  echo "frpc failed to start, last log lines:" >&2
+  tail -n 20 "$LOG" >&2 2>/dev/null
+  rm -f "$PIDFILE"
+  return 1
+}
+
+do_stop() {
+  local pids p i
+  pids="$( { pid_from_file; all_pids; } | sort -u )"
+  if [ -z "$pids" ]; then
+    rm -f "$PIDFILE"
+    echo "frpc not running"
+    return 0
+  fi
+  for p in $pids; do
+    kill "$p" 2>/dev/null
+  done
+  i=0
+  while [ $i -lt 10 ]; do
+    if ! is_running && [ -z "$(all_pids)" ]; then break; fi
+    sleep 1
+    i=$((i + 1))
+  done
+  for p in $( { pid_from_file; all_pids; } | sort -u ); do
+    kill -9 "$p" 2>/dev/null
+  done
+  rm -f "$PIDFILE"
+  echo "frpc stopped"
+  return 0
+}
+
+do_status() {
+  if is_running; then
+    echo "frpc running (PID $(pid_from_file))"
+    return 0
+  fi
+  local pids
+  pids="$(all_pids)"
+  if [ -n "$pids" ]; then
+    echo "frpc running (PID $(echo "$pids" | tr '\n' ' '))"
+    return 0
+  fi
+  echo "frpc stopped"
+  return 3
+}
+
+do_restart() {
+  # Detach from the calling session: restart is often issued over an SSH
+  # session that itself rides an frpc tunnel - do_stop severs that tunnel
+  # and the shell (and this script) gets killed before do_start runs,
+  # leaving frpc down. Run stop+start in a detached session instead.
+  if [ -n "$FRPC_RESTART_DETACHED" ]; then
+    do_stop
+    do_start
+    return $?
+  fi
+  echo "frpc restarting (detached)"
+  FRPC_RESTART_DETACHED=1 setsid nohup "$0" restart >> "$LOG" 2>&1 < /dev/null &
+  return 0
+}
+
+case "$1" in
+  start)   do_start ;;
+  stop)    do_stop ;;
+  restart) do_restart ;;
+  status)  do_status ;;
+  *)
+    echo "Usage: $0 {start|stop|restart|status}" >&2
+    exit 2
+    ;;
+esac
+EOF_FRPC_RC
+
+chmod 644 "$PLUGIN_DIR/frpc.page" "$PLUGIN_DIR/include/frpc.inc.php"
+chmod +x "$PLUGIN_DIR/scripts/rc.frpc"
+
+# Migration: drop old frpc autostart lines from /boot/config/go (only lines
+# referencing our config), keeping a timestamped backup first.
+GO_FILE="/boot/config/go"
+if [ -f "$GO_FILE" ] && grep -q '/boot/config/frpc/frpc\.toml' "$GO_FILE"; then
+  cp -a "$GO_FILE" "$GO_FILE.bak-frpc-$(date +%Y%m%d%H%M%S)"
+  grep -v '/boot/config/frpc/frpc\.toml' "$GO_FILE" > "$GO_FILE.tmp-frpc"
+  mv "$GO_FILE.tmp-frpc" "$GO_FILE"
+  chmod +x "$GO_FILE"
+  echo "Removed frpc autostart line(s) from $GO_FILE (backup kept alongside)."
+fi
+
+# Stop any already-running frpc (e.g. started from go) so the plugin-managed
+# instance does not collide with it on remote ports.
+if pgrep -x frpc >/dev/null 2>&1; then
+  "$PLUGIN_DIR/scripts/rc.frpc" stop
+fi
+
+ENABLED="$(grep -E '^ENABLED=' "$BOOT_PLUGIN_DIR/frpc.cfg" 2>/dev/null | head -n 1 | cut -d= -f2 | tr -d '"')"
+[ -z "$ENABLED" ] && ENABLED="yes"
+if [ "$ENABLED" = "yes" ]; then
+  if grep -Eq "^[[:space:]]*serverAddr[[:space:]]*=[[:space:]]*[\"'][^\"']+" "$FRPC_DIR/frpc.toml"; then
+    "$PLUGIN_DIR/scripts/rc.frpc" start || echo "WARNING: frpc did not start, see /var/log/frpc.log" >&2
+  else
+    echo "frpc not configured yet (empty serverAddr), skipping start."
+  fi
+else
+  echo "frpc autostart disabled (ENABLED=no)."
+fi
+
+echo "frpc plugin installed. Settings -> frpc to configure."
+]]>
+</INLINE>
+</FILE>
+
+<FILE Run="/bin/bash" Method="remove">
+<INLINE>
+<![CDATA[
+# frpc plugin uninstall: stop the service and remove plugin files.
+# Configuration and binary under /boot/config/frpc are kept on purpose,
+# so reinstalling picks up the previous setup.
+PLUGIN_DIR="/usr/local/emhttp/plugins/frpc"
+if [ -x "$PLUGIN_DIR/scripts/rc.frpc" ]; then
+  "$PLUGIN_DIR/scripts/rc.frpc" stop
+elif pgrep -x frpc >/dev/null 2>&1; then
+  pkill -x frpc
+fi
+rm -rf "$PLUGIN_DIR"
+rm -f /usr/local/bin/frpc /var/run/frpc.pid
+echo "frpc plugin removed. Kept /boot/config/frpc (config + binary) and /boot/config/plugins/frpc."
+]]>
+</INLINE>
+</FILE>
+</PLUGIN>
