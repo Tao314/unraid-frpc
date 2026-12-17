@@ -11,7 +11,7 @@ Unraid 原生插件：在 Unraid 设置页里管理 [frp](https://github.com/fat
    https://raw.githubusercontent.com/Tao314/unraid-frpc/main/frpc.plg
    ```
 
-3. 装好后到「设置（Settings）→ frpc」填服务器地址、端口、token 和隧道，保存后点「重启」生效。
+3. 装好后到「设置（Settings）→ 网络服务（Network Services）→ frpc」填服务器地址、端口、token 和隧道，保存后点「重启」生效。
 
 安装时插件会：
 

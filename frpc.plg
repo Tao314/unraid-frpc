@@ -2,12 +2,15 @@
 <!DOCTYPE PLUGIN [
   <!ENTITY name "frpc">
   <!ENTITY author "Tao314">
-  <!ENTITY version "2026.12.17.1">
+  <!ENTITY version "2026.12.17.2">
   <!ENTITY pluginURL "https://raw.githubusercontent.com/Tao314/unraid-frpc/main/frpc.plg">
   <!ENTITY support "https://github.com/Tao314/unraid-frpc">
 ]>
 <PLUGIN name="&name;" author="&author;" version="&version;" pluginURL="&pluginURL;" support="&support;">
 <CHANGES>
+###2026.12.17.2
+- Move the frpc entry to Settings -> Network Services as its own
+  button (like Tailscale) instead of the general Settings panel.
 ###2026.12.17.1
 - Tunnel list sorted by local IP, then local port (display and saved
   config); click the Local IP header to toggle ascending/descending.
@@ -82,11 +85,11 @@ serverPort = 5443
 [auth]
 token = ""
 EOF_FRPC_TOML
-  echo "Created $FRPC_DIR/frpc.toml - configure it in Settings -> frpc."
+  echo "Created $FRPC_DIR/frpc.toml - configure it in Settings -> Network Services -> frpc."
 fi
 
 cat > "$PLUGIN_DIR/frpc.page" <<'EOF_FRPC_PAGE'
-Menu="Settings"
+Menu="NetworkServices"
 Title="frpc"
 ---
 <?PHP
@@ -834,7 +837,7 @@ else
   echo "frpc autostart disabled (ENABLED=no)."
 fi
 
-echo "frpc plugin installed. Settings -> frpc to configure."
+echo "frpc plugin installed. Settings -> Network Services -> frpc to configure."
 ]]>
 </INLINE>
 </FILE>
