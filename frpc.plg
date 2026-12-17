@@ -2,12 +2,16 @@
 <!DOCTYPE PLUGIN [
   <!ENTITY name "frpc">
   <!ENTITY author "Tao314">
-  <!ENTITY version "2026.12.17.3">
+  <!ENTITY version "2026.12.17.4">
   <!ENTITY pluginURL "https://raw.githubusercontent.com/Tao314/unraid-frpc/main/frpc.plg">
   <!ENTITY support "https://github.com/Tao314/unraid-frpc">
 ]>
 <PLUGIN name="&name;" author="&author;" version="&version;" pluginURL="&pluginURL;" support="&support;">
 <CHANGES>
+###2026.12.17.4
+- Fix invalid TOML on save/delete when the existing config used a
+  dotted auth.method key: it is now written inside [auth] instead of
+  conflicting with the [auth] table (frpc failed to start).
 ###2026.12.17.3
 - Fix CSRF: emhttp already validates csrf_token on every POST and
   unsets it; the page re-checking it made every action fail. Removed
@@ -493,6 +497,12 @@ function frpc_parse_toml_text($text) {
       if ($key === 'serverAddr') $cfg['serverAddr'] = (string)$value;
       elseif ($key === 'serverPort') $cfg['serverPort'] = $value;
       elseif ($key === 'auth.token' || $key === 'token') $cfg['token'] = (string)$value;
+      elseif (strpos($key, 'auth.') === 0) {
+        // Dotted auth.* keys (e.g. auth.method) belong in [auth];
+        // emitting them at top level then adding [auth] is invalid TOML.
+        if (!isset($cfg['extra_sections']['auth'])) $cfg['extra_sections']['auth'] = array();
+        $cfg['extra_sections']['auth'][] = substr($key, 5) . ' = ' . $raw;
+      }
       else $cfg['extra'][$key] = $raw;
     } elseif ($section === 'auth') {
       if ($key === 'token') $cfg['token'] = (string)$value;
@@ -539,6 +549,7 @@ function frpc_generate_toml($cfg) {
   $out .= 'serverAddr = ' . frpc_toml_quote($cfg['serverAddr']) . "\n";
   $out .= 'serverPort = ' . intval($cfg['serverPort']) . "\n";
   foreach ($cfg['extra'] as $k => $raw) {
+    if (strpos($k, 'auth.') === 0) continue; // never dotted auth + [auth]
     if (strpos($k, '#raw') === 0) $out .= $raw . "\n";
     else $out .= $k . ' = ' . $raw . "\n";
   }
