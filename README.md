@@ -16,10 +16,10 @@ Unraid 原生插件：在 Unraid 设置页里管理 [frp](https://github.com/fat
 安装时插件会：
 
 - 创建 `/boot/config/plugins/frpc`（插件设置）和 `/boot/config/frpc`（frpc 配置与二进制）；
-- 若 `/boot/config/frpc/frpc` 不存在，从 fatedier/frp 的 v0.72.0 GitHub release 下载 linux_amd64 版，提取 frpc 并验证能运行后放到该处；下载或校验失败会报错，但不会中断安装、也不会动已有的二进制；
+- 从 fatedier/frp 的 v0.72.0 GitHub release 下载 linux_amd64 压缩包到 `/boot/config/plugins/frpc`，由 Unraid 校验固定的 SHA256，校验不通过则中断安装；若 `/boot/config/frpc/frpc` 不存在，再从中提取 frpc 并验证能运行后放到该处，不会动已有的二进制；
 - 把设置页、控制脚本写入 `/usr/local/emhttp/plugins/frpc/`；
 - 迁移旧的开机自启：备份 `/boot/config/go`（同目录 `go.bak-frpc-<时间戳>`），并删除其中含 `/boot/config/frpc/frpc.toml` 的启动行（其他行不动）；
-- 若已有 frpc 进程在跑，先停掉再由插件启动，避免重复占用远程端口；
+- 若宿主机上已有 frpc 进程在跑，先停掉再由插件启动，避免重复占用远程端口（Docker 等容器里的 frpc 不受影响）；
 - 开机自启默认启用（`ENABLED=yes`）且已配置服务器地址时，自动启动 frpc。
 
 已有 `/boot/config/frpc/frpc.toml` 和二进制的机器可以直接装，配置原样沿用。
@@ -65,7 +65,7 @@ localPort = 22
 remotePort = 6022
 ```
 
-手动改 `frpc.toml` 后，在设置页点「重启」即可生效。手动升级 frpc：把新版二进制覆盖到 `/boot/config/frpc/frpc` 后重启 frpc（插件只在二进制缺失时才下载，不会覆盖你放的版本）。
+手动改 `frpc.toml` 后，在设置页点「重启」即可生效。手动升级 frpc：把新版二进制覆盖到 `/boot/config/frpc/frpc` 后重启 frpc（插件只在二进制缺失时才从压缩包提取，不会覆盖你放的版本）。
 
 ## 更新
 
@@ -78,7 +78,7 @@ remotePort = 6022
 ## 说明与限制
 
 - 仅支持 x86_64（linux_amd64 二进制）。
-- 下载的二进制只做「能运行（`-v`）」校验，没有固定校验和（checksum）校验；介意的可以自己放二进制到 `/boot/config/frpc/frpc`，插件不会覆盖。
+- 下载的 frp 压缩包由 Unraid 按 `.plg` 中固定的 SHA256 校验；也可以自己放二进制到 `/boot/config/frpc/frpc`，插件不会覆盖。
 - 设置页只管理上面列出的配置子集；更复杂的 frpc 配置（visitor、负载均衡、插件等）请手改 `frpc.toml`，未知内容保存时会被保留。
 - 全新安装且未填服务器地址时不会自动启动，填好保存并重启即可。
 
