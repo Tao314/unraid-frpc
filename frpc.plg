@@ -32,6 +32,16 @@
 - Migrates autostart away from /boot/config/go (with backup).
 </CHANGES>
 
+<!--
+  The official frp release. Unraid checks the SHA256 and keeps the archive on
+  the flash, so a reboot does not download it again. For a new frp version,
+  change the version in Name, URL and FRP_VERSION below, and the SHA256.
+-->
+<FILE Name="/boot/config/plugins/frpc/frp_0.72.0_linux_amd64.tar.gz">
+<URL>https://github.com/fatedier/frp/releases/download/v0.72.0/frp_0.72.0_linux_amd64.tar.gz</URL>
+<SHA256>daf719b32ca2778770bb92955e231a07414d754378b9af328aa2642862479804</SHA256>
+</FILE>
+
 <FILE Run="/bin/bash">
 <INLINE>
 <![CDATA[
@@ -48,22 +58,16 @@ if [ ! -f "$BOOT_PLUGIN_DIR/frpc.cfg" ]; then
   echo 'ENABLED="yes"' > "$BOOT_PLUGIN_DIR/frpc.cfg"
 fi
 
-# Download the frpc binary once; afterwards it lives on the flash drive and
-# is reused across reboots and plugin updates. A failed download or a binary
-# that does not run is reported but does not abort the install, and an
-# existing binary is never touched.
+# Unpack the frpc binary once from the archive Unraid downloaded and checked;
+# afterwards it lives on the flash drive and is reused across reboots and
+# plugin updates. A binary that does not run is reported but does not abort
+# the install, and an existing binary is never touched.
 if [ -f "$FRPC_DIR/frpc" ]; then
   chmod +x "$FRPC_DIR/frpc" 2>/dev/null
 else
-  echo "frpc binary not found, downloading frp v${FRP_VERSION} (linux_amd64)..."
+  echo "frpc binary not found, unpacking frp v${FRP_VERSION} (linux_amd64)..."
   TMPDIR_DL="$(mktemp -d)"
-  TARBALL="$TMPDIR_DL/frp.tar.gz"
-  URL="https://github.com/fatedier/frp/releases/download/v${FRP_VERSION}/frp_${FRP_VERSION}_linux_amd64.tar.gz"
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --connect-timeout 15 -o "$TARBALL" "$URL"
-  else
-    wget -q -O "$TARBALL" "$URL"
-  fi
+  TARBALL="$BOOT_PLUGIN_DIR/frp_${FRP_VERSION}_linux_amd64.tar.gz"
   if [ -s "$TARBALL" ] && tar -xzf "$TARBALL" -C "$TMPDIR_DL" 2>/dev/null; then
     EXTRACTED="$(find "$TMPDIR_DL" -type f -name frpc | head -n 1)"
     if [ -n "$EXTRACTED" ]; then
@@ -73,18 +77,20 @@ else
         chmod +x "$FRPC_DIR/frpc"
         echo "frpc $("$FRPC_DIR/frpc" -v 2>/dev/null) installed to $FRPC_DIR/frpc"
       else
-        echo "ERROR: downloaded frpc failed verification (-v), not installing it." >&2
+        echo "ERROR: unpacked frpc failed verification (-v), not installing it." >&2
         echo "       Put a working frpc binary at $FRPC_DIR/frpc manually." >&2
       fi
     else
-      echo "ERROR: frpc not found inside the downloaded archive." >&2
+      echo "ERROR: frpc not found inside $TARBALL." >&2
     fi
   else
-    echo "ERROR: failed to download or extract $URL" >&2
+    echo "ERROR: failed to extract $TARBALL" >&2
     echo "       Put a working frpc binary at $FRPC_DIR/frpc manually." >&2
   fi
   rm -rf "$TMPDIR_DL"
 fi
+# Archives of older frp versions are no longer needed.
+find "$BOOT_PLUGIN_DIR" -maxdepth 1 -type f -name 'frp_*_linux_amd64.tar.gz' ! -name "frp_${FRP_VERSION}_linux_amd64.tar.gz" -delete
 
 # Default config template for a fresh install (existing config is kept).
 if [ ! -f "$FRPC_DIR/frpc.toml" ]; then
@@ -729,14 +735,18 @@ is_running() {
   kill -0 "$p" 2>/dev/null
 }
 
-# PIDs of any frpc process (including one started outside this script,
-# e.g. an old /boot/config/go line), excluding this script itself.
+# PIDs of any frpc process on the host (including one started outside this
+# script, e.g. an old /boot/config/go line). The host also sees processes
+# inside Docker and LXC containers; those have their own mount namespace and
+# are not ours to count or stop.
 all_pids() {
-  if command -v pgrep >/dev/null 2>&1; then
-    pgrep -x frpc 2>/dev/null
-  else
-    ps -eo pid,comm 2>/dev/null | awk '$2 == "frpc" {print $1}'
-  fi
+  local p host_ns
+  host_ns="$(readlink /proc/self/ns/mnt)"
+  [ -n "$host_ns" ] || return 0
+  for p in $(pgrep -x frpc 2>/dev/null || ps -eo pid,comm 2>/dev/null | awk '$2 == "frpc" {print $1}'); do
+    [ "$(readlink "/proc/$p/ns/mnt" 2>/dev/null)" = "$host_ns" ] && echo "$p"
+  done
+  return 0
 }
 
 do_start() {
@@ -860,8 +870,9 @@ if [ -f "$GO_FILE" ] && grep -q '/boot/config/frpc/frpc\.toml' "$GO_FILE"; then
   echo "Removed frpc autostart line(s) from $GO_FILE (backup kept alongside)."
 fi
 
-# Stop any already-running frpc (e.g. started from go) so the plugin-managed
-# instance does not collide with it on remote ports.
+# Stop any frpc already running on the host (e.g. started from go) so the
+# plugin-managed instance does not collide with it on remote ports. rc.frpc
+# leaves an frpc inside a container alone.
 if pgrep -x frpc >/dev/null 2>&1; then
   "$PLUGIN_DIR/scripts/rc.frpc" stop
 fi
@@ -892,11 +903,10 @@ echo "frpc plugin installed. Settings -> Network Services -> frpc to configure."
 PLUGIN_DIR="/usr/local/emhttp/plugins/frpc"
 if [ -x "$PLUGIN_DIR/scripts/rc.frpc" ]; then
   "$PLUGIN_DIR/scripts/rc.frpc" stop
-elif pgrep -x frpc >/dev/null 2>&1; then
-  pkill -x frpc
 fi
 rm -rf "$PLUGIN_DIR"
 rm -f /usr/local/bin/frpc /var/run/frpc.pid
+rm -f /boot/config/plugins/frpc/frp_*_linux_amd64.tar.gz
 echo "frpc plugin removed. Kept /boot/config/frpc (config + binary) and /boot/config/plugins/frpc."
 ]]>
 </INLINE>
