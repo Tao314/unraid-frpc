@@ -2,6 +2,7 @@
 <Plugin>
   <Name>frpc</Name>
   <PluginURL>https://raw.githubusercontent.com/Tao314/unraid-frpc/main/frpc.plg</PluginURL>
+  <PluginAuthor>Tao314</PluginAuthor>
   <Category>Tools:Utilities Network:Proxy</Category>
   <Icon>https://raw.githubusercontent.com/Tao314/unraid-frpc/main/icon.svg</Icon>
   <Overview>Manage the frp client (frpc) from Settings > Network Services: server address, token, tunnel list (add/edit/delete, sorted by local IP), start/stop/restart, autostart on boot and log view. Reuses an existing /boot/config/frpc/frpc.toml and binary; includes frpc v0.72.0 (linux_amd64), used only if the binary is missing. Unknown config keys are preserved on save.</Overview>
